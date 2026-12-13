@@ -1,0 +1,483 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+/*FONTS*/
+html,body{margin:0;background:#000;overflow:hidden}
+canvas{display:block}
+</style></head>
+<body><canvas id="c" width="1080" height="1920"></canvas>
+<script>
+// Drawn in Code · Phosphor CRT Archive kit. "ARCHIVE_001" (1987 tape that knows you're watching).
+// window.render(t) draws frame t (seconds). Everything is code-drawn; screen content is greyscale, tinted in the warp pass.
+const W = 1080, H = 1920, END = 31.6;
+const C = document.getElementById('c'), X = C.getContext('2d');
+const FW = 256, FH = 195;                   // footage resolution (tape)
+const SW = 820, SH = 624;                   // screen resolution
+const SX = 130, SY = 548;                   // screen position on the frame (before push-in)
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+const hash = n => { const s = Math.sin(n * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+const h2 = (a, b) => hash(a * 57.3 + b * 13.7);
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const sm = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+
+// ---------------------------------------------------------------- corridor (static CCTV, precomputed)
+const CAM = { x: 0.25, y: 2.05, z: 0 }, PITCH = -0.10, YAW = 0.04, FX = 0.62, FY = 0.62 * FH / FW;
+const WALL = 1.3, CEIL = 2.7, ENDZ = 24;
+const LIGHTS = [2.5, 7.5, 12.5, 17.5, 22.5];          // ceiling fixtures (index 2 flickers)
+const BASE = new Float32Array(FW * FH), FLK = new Float32Array(FW * FH);
+function camDir(px, py) {
+  const sx = ((px + .5) / FW * 2 - 1) * FX, sy = -((py + .5) / FH * 2 - 1) * FY;
+  const cp = Math.cos(PITCH), sp = Math.sin(PITCH), cy = Math.cos(YAW), syw = Math.sin(YAW);
+  let dy = sy * cp + 1 * sp, dz = -sy * sp + 1 * cp, dx = sx;
+  const dx2 = dx * cy + dz * syw, dz2 = -dx * syw + dz * cy;
+  return [dx2, dy, dz2];
+}
+function proj(x, y, z) {
+  let rx = x - CAM.x, ry = y - CAM.y, rz = z - CAM.z;
+  const cy = Math.cos(YAW), syw = Math.sin(YAW), cp = Math.cos(PITCH), sp = Math.sin(PITCH);
+  const x1 = rx * cy - rz * syw, z1 = rx * syw + rz * cy;
+  const y2 = ry * cp - z1 * sp, z2 = ry * sp + z1 * cp;
+  return [((x1 / z2) / FX + 1) / 2 * FW - .5, ((-(y2 / z2)) / FY + 1) / 2 * FH - .5, z2];
+}
+const frac = x => x - Math.floor(x);
+(function buildCorridor() {
+  for (let py = 0; py < FH; py++) for (let px = 0; px < FW; px++) {
+    const [dx, dy, dz] = camDir(px, py);
+    const tx = dx > 0 ? (WALL - CAM.x) / dx : (-WALL - CAM.x) / dx;
+    const ty = dy < 0 ? (0 - CAM.y) / dy : (CEIL - CAM.y) / dy;
+    const tz = (ENDZ - CAM.z) / dz;
+    const t = Math.min(tx, ty, tz);
+    const p = [CAM.x + dx * t, CAM.y + dy * t, CAM.z + dz * t];
+    let a = 0.3, n = [0, 0, -1], emis = -1, kind;
+    if (t === tz) { kind = 'end'; a = Math.abs(p[0]) < 0.5 && p[1] < 2.1 ? 0.03 : 0.22; }
+    else if (t === tx) {
+      kind = 'wall'; const side = Math.sign(dx); n = [-side, 0, 0]; const y = p[1], z = p[2];
+      a = y < 0.95 ? 0.30 : y < 1.06 ? 0.09 : y > 2.45 ? 0.38 : 0.52;
+      if (frac(z / 1.6) < 0.035) a *= 0.62;
+      const doors = side > 0 ? [4.5, 11, 17.5] : [7.5, 14, 20];
+      for (const dc of doors) if (Math.abs(z - dc) < 0.56 && y < 2.16) {
+        a = (Math.abs(z - dc) > 0.48 || y > 2.08) ? 0.07 : 0.17;
+        if (Math.abs(z - (dc + 0.32)) < 0.04 && Math.abs(y - 1.0) < 0.05) a = 0.5;
+        if (Math.abs(z - dc) < 0.16 && y > 1.45 && y < 1.75) a = 0.36;   // little window in the door
+      }
+      if (side < 0 && Math.abs(z - 9.6) < 0.18 && Math.abs(y - 1.9) < 0.12) { emis = 2; a = 0.9; } // wall sconce
+    } else if (dy < 0) {
+      kind = 'floor'; n = [0, 1, 0]; a = 0.44;
+      if (frac(p[0] / 0.6) < 0.04 || frac(p[2] / 0.6) < 0.04) a = 0.33;
+    } else {
+      kind = 'ceil'; n = [0, -1, 0]; a = 0.27; const x = p[0], z = p[2];
+      if (Math.abs(x + 0.85) < 0.1) a = 0.13 + 0.12 * (1 - Math.abs(x + 0.85) / 0.1);
+      if (Math.abs(x + 0.55) < 0.05) a = 0.12;
+      if (frac(z / 3) < 0.06) a = 0.15;
+      LIGHTS.forEach((lz, i) => { if (Math.abs(z - lz) < 0.6 && Math.abs(x - 0.2) < 0.22) emis = i; });
+    }
+    let base = 0.035, flk = 0;
+    LIGHTS.forEach((lz, i) => {
+      const lp = [0.2, 2.6, lz], v = [lp[0] - p[0], lp[1] - p[1], lp[2] - p[2]];
+      const d = Math.hypot(v[0], v[1], v[2]) + 1e-6;
+      let lam = (n[0] * v[0] + n[1] * v[1] + n[2] * v[2]) / d;
+      lam = kind === 'ceil' ? 0.25 : kind === 'end' ? 0.6 : Math.max(0, lam);
+      let c = a * 1.5 * lam / (1 + 0.42 * d * d);
+      if (kind === 'floor') {       // glossy streak: reflection of the fixture
+        const zr = lz * CAM.y / (CAM.y + 2.6);
+        c += 0.34 * Math.exp(-((p[0] - 0.2) ** 2) / 0.05 - ((p[2] - zr) ** 2) / (0.12 + zr * 0.08));
+      }
+      if (i === 2) flk += c; else base += c;
+    });
+    { // sconce on the left wall
+      const v = [-1.25 - p[0], 1.9 - p[1], 9.6 - p[2]], d = Math.hypot(...v);
+      const lam = kind === 'wall' && n[0] > 0 ? Math.max(0, (v[0]) / d) * 0.3 + 0.2 : 0.4;
+      base += a * 0.9 * lam / (1 + 1.2 * d * d);
+    }
+    if (emis >= 0) { if (emis === 2) flk += 1.25; else base += 1.25; }
+    const fog = Math.exp(-0.07 * t);
+    const i = py * FW + px;
+    BASE[i] = 1.12 * Math.pow(base * fog, 1.05); FLK[i] = 1.12 * flk * fog;
+  }
+})();
+const corrC = mk(FW, FH);       // clean corridor (for the mini monitor in CAMERA_02)
+{
+  const cx = corrC.getContext('2d'), im = cx.createImageData(FW, FH);
+  for (let i = 0; i < FW * FH; i++) { const v = clamp(BASE[i] + FLK[i]) * 255; im.data[i * 4] = im.data[i * 4 + 1] = im.data[i * 4 + 2] = v; im.data[i * 4 + 3] = 255; }
+  cx.putImageData(im, 0, 0);
+}
+
+// ---------------------------------------------------------------- timeline
+const GLITCH = [[3.8, .22, .5], [5.6, .2, .45], [8.35, .5, .8], [11.6, .2, .5], [17.9, .25, .55], [21.55, .8, 1], [25.45, .5, .9], [29.35, .22, .7], [30.15, .62, 1]];
+function glitchAt(t) {
+  let g = 0;
+  for (const [a, d, k] of GLITCH) if (t >= a && t < a + d) g = Math.max(g, k * (0.55 + 0.45 * hash(Math.floor(t * 30) + a)));
+  return g;
+}
+const CAM2 = t => t >= 22.3 && t < 30.75;
+function flicker(t) {
+  const w = Math.floor(t / 0.07), r = hash(w * 3.1);
+  const p = t > 17 ? 0.16 : 0.07;
+  return r < p ? 0.15 + 0.3 * hash(w) : 1;
+}
+// the 1987 figure in the hallway: feet z over time
+function figZ(t) {
+  if (t < 8.5) return null;
+  if (t < 17) return 21 - (t - 8.5) / 8.5 * 13.5;           // 21 -> 7.5
+  if (t < 20.6) return 7.5 - sm(17, 20.6, t) * 5.3;          // slows to 2.2
+  return t < 22.3 ? 2.2 : null;
+}
+// terminal log: [time, text, block, style]  style: 0 normal, 1 inverse warning, 2 dim
+const LOG = [
+  [-9, 'ARCHIVE_001', 'top', 0], [0.25, 'playback resumed...', 'top', 0], [1.1, 'original timestamp: 1987-04-17 03:12', 'top', 0],
+  [2.6, 'comparing archived frame...', 'top', 0], [3.8, 'current session: MATCH FOUND', 'top', 0],
+  [5.6, 'WARNING: RECORDING MODIFIED.', 'top', 1], [6.8, 'modified frame: JUST NOW', 'top', 0], [7.9, 'source: CAMERA_02', 'top', 0],
+  [8.7, 'REMOTE SUBJECT DETECTED.', 'bot', 0], [9.6, 'location: ARCHIVE_001', 'bot', 0], [10.5, 'subject identity: UNKNOWN', 'bot', 0],
+  [11.6, '#CLEAR', 'top'],
+  [11.7, 'CAMERA_02: NEVER INSTALLED.', 'top', 1], [12.9, 'registry: NO RECORD FOUND', 'top', 0], [13.9, 'signal: ACTIVE', 'top', 0],
+  [15.0, 'tracing signal origin...', 'top', 0], [16.4, 'origin: NOT IN THIS BUILDING', 'top', 0], [17.9, 'origin: CURRENT SESSION', 'top', 1],
+  [19.3, 'cross-ref active viewers... 1 FOUND', 'top', 0], [20.8, 'switching to CAMERA_02...', 'top', 0],
+  [22.3, '#CLEAR', 'top'], [22.3, '#CLEAR', 'bot'],
+  [22.4, 'CAMERA_02 // LIVE', 'top', 1], [23.0, 'location: CURRENT SESSION', 'top', 0], [23.9, 'subject_01: VIEWER', 'top', 0],
+  [26.0, 'subject_02 detected.', 'top', 0], [26.9, 'subject_02 timestamp: 1987-04-17', 'top', 0],
+  [22.6, 'recording status: LIVE', 'bot', 0], [28.0, 'IT IS WATCHING THIS SESSION.', 'bot', 1],
+  [30.75, '#CLEAR', 'top'], [30.75, '#CLEAR', 'bot'], [30.75, 'ARCHIVE_001', 'top', 0],
+];
+const CPS = 30;   // typing speed, characters per second
+const CAPTIONS = [
+  [0.9, 5.4, 'Found in the basement of a closed hospital.'],
+  [5.6, 11.4, 'Someone edited it. Today.'],
+  [11.7, 17.7, 'Camera 2 was never installed.'],
+  [17.9, 22.2, 'So where is it filming from?'],
+  [22.5, 25.4, 'It found the person watching.'],
+  [28.2, 30.5, "Don't turn around."],
+];
+
+// ---------------------------------------------------------------- footage frame (greyscale, FW x FH)
+const F = mk(FW, FH), Fx = F.getContext('2d');
+const fIm = Fx.createImageData(FW, FH);
+function silhouette(ctx, parts, fill, rim, rimOff) {
+  for (const pass of rim ? [0, 1] : [1]) {
+    ctx.fillStyle = pass ? fill : rim; ctx.strokeStyle = ctx.fillStyle;
+    const oy = pass ? 0 : -rimOff;
+    for (const p of parts) {
+      ctx.beginPath();
+      if (p.e) ctx.ellipse(p.e[0], p.e[1] + oy, p.e[2], p.e[3], p.e[4] || 0, 0, 7);
+      else { ctx.moveTo(p.poly[0][0], p.poly[0][1] + oy); for (const q of p.poly.slice(1)) ctx.lineTo(q[0], q[1] + oy); ctx.closePath(); }
+      ctx.fill();
+    }
+  }
+}
+function hallFigure(t) {
+  const z = figZ(t); if (z === null) return null;
+  const walking = t < 20.6, ph = (t - 8.5) * 5.2 + Math.sin(t * 1.3) * 0.6;   // slightly uneven gait
+  const sway = walking ? Math.sin(ph / 2) * 0.035 : 0, bob = walking ? Math.abs(Math.sin(ph / 2)) * 0.03 : 0;
+  const fx = 0.05 + sway, P = (x, y) => { const q = proj(fx + x, y + bob, z); return [q[0], q[1]]; };
+  const look = sm(20.7, 21.6, t);                    // head tilts up to the camera
+  const head = P(0, 1.69 + look * 0.02), hr = P(0.1, 1.69)[0] - P(0, 1.69)[0];
+  const liftL = walking ? Math.max(0, Math.sin(ph)) * 0.1 : 0, liftR = walking ? Math.max(0, -Math.sin(ph)) * 0.1 : 0;
+  const leg = (s, lift) => ({ poly: [P(s * 0.03, 0.98), P(s * 0.19, 0.98), P(s * 0.17, lift), P(s * 0.06, lift)] });
+  const sw = walking ? Math.sin(ph) * 0.04 : 0;
+  const arm = s => ({ poly: [P(s * 0.17, 1.5), P(s * 0.26, 1.46), P(s * (0.29 + sw * s), 0.74), P(s * (0.22 + sw * s), 0.74)] });
+  const parts = [leg(-1, liftL), leg(1, liftR), arm(-1), arm(1),
+    { poly: [P(-0.22, 1.5), P(0.22, 1.5), P(0.18, 0.95), P(-0.18, 0.95)] },
+    { e: [P(0, 1.47)[0], P(0, 1.47)[1], P(0.25, 0)[0] - P(0, 0)[0], (P(0, 1.38)[1] - P(0, 1.56)[1]) / 2] },
+    { poly: [P(-0.05, 1.62), P(0.05, 1.62), P(0.05, 1.5), P(-0.05, 1.5)] },
+    { e: [head[0], head[1], hr, hr * 1.28, look * -0.15] }];
+  return { parts, head, hr, z };
+}
+function drawCorridor(t) {
+  const fl = flicker(t), d = fIm.data;
+  for (let i = 0; i < FW * FH; i++) { const v = clamp(BASE[i] + FLK[i] * fl) * 255; d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v; d[i * 4 + 3] = 255; }
+  Fx.putImageData(fIm, 0, 0);
+  const fig = hallFigure(t);
+  if (fig) {
+    silhouette(Fx, fig.parts, 'rgb(5,5,5)', 'rgb(60,60,60)', Math.max(0.6, 8 / fig.z));
+    if (t > 21.2) {   // two pale points where the eyes should be
+      const on = hash(Math.floor(t * 12)) > 0.25 ? 1 : 0.3, e = fig.hr * 0.42;
+      Fx.fillStyle = `rgba(210,210,210,${0.85 * on * sm(21.2, 21.6, t)})`;
+      Fx.fillRect(fig.head[0] - e - 0.7, fig.head[1] - fig.hr * 0.15, 1.6, 1.1);
+      Fx.fillRect(fig.head[0] + e - 0.9, fig.head[1] - fig.hr * 0.15, 1.6, 1.1);
+    }
+  }
+  return fig;
+}
+function drawCam2(t) {
+  const black = t >= 25.45 && t < 25.95;
+  const glow = black ? 0.05 : 0.85 + 0.15 * Math.sin(t * 9) * (hash(Math.floor(t * 8)) > 0.8 ? 1 : 0);
+  Fx.fillStyle = '#080808'; Fx.fillRect(0, 0, FW, FH);
+  const MX = 128, MY = 66;
+  let g = Fx.createRadialGradient(MX, MY, 4, MX, MY, 120);
+  g.addColorStop(0, `rgba(120,120,120,${0.55 * glow})`); g.addColorStop(0.5, `rgba(60,60,60,${0.35 * glow})`); g.addColorStop(1, 'rgba(0,0,0,0)');
+  Fx.fillStyle = g; Fx.fillRect(0, 0, FW, FH);
+  // desk
+  g = Fx.createLinearGradient(0, 112, 0, FH); g.addColorStop(0, `rgba(70,70,70,${0.9 * glow})`); g.addColorStop(1, 'rgba(10,10,10,1)');
+  Fx.fillStyle = g; Fx.beginPath(); Fx.moveTo(0, 124); Fx.lineTo(FW, 118); Fx.lineTo(FW, FH); Fx.lineTo(0, FH); Fx.fill();
+  // monitor (back three-quarter: body, bezel, screen)
+  Fx.fillStyle = `rgb(${34 * glow + 8},${34 * glow + 8},${34 * glow + 8})`; Fx.fillRect(MX - 40, MY - 30, 80, 70);
+  Fx.fillStyle = `rgb(${50 * glow + 6},${50 * glow + 6},${50 * glow + 6})`; Fx.fillRect(MX - 22, MY + 40, 44, 12);
+  Fx.fillStyle = '#000'; Fx.fillRect(MX - 32, MY - 24, 64, 48);
+  if (!black) {
+    Fx.globalAlpha = glow; Fx.drawImage(corrC, MX - 31, MY - 23, 62, 46);
+    Fx.fillStyle = '#ddd'; for (let k = 0; k < 4; k++) Fx.fillRect(MX - 28, MY - 20 + k * 3, 10 + hash(k + 3) * 16, 1);
+    Fx.globalAlpha = 1;
+  }
+  // the viewer, from behind (rim-lit by the screen)
+  const vx = 112, vy = 124, br = Math.sin(t * 1.7) * 0.6;
+  silhouette(Fx, [{ e: [vx, vy + br, 15, 18] }, { poly: [[vx - 6, vy + 14], [vx + 6, vy + 14], [vx + 7, vy + 26], [vx - 7, vy + 26]] }, { e: [vx, vy + 62 + br, 56, 40] }],
+    'rgb(3,3,3)', `rgb(${110 * glow},${110 * glow},${110 * glow})`, 1.6);
+  // subject_02: the 1987 figure, standing right behind the viewer
+  let fig2 = null;
+  if (t >= 25.95) {
+    const fx = 184, fy = 54, turn = sm(29.3, 29.9, t), bre = Math.sin(t * 1.1) * 0.8;
+    silhouette(Fx, [{ e: [fx - turn * 3, fy + bre, 19, 24] }, { poly: [[fx - 8, fy + 18], [fx + 8, fy + 18], [fx + 9, fy + 34], [fx - 9, fy + 34]] },
+      { poly: [[fx - 52, fy + 40 + bre], [fx + 56, fy + 42 + bre], [fx + 64, FH + 5], [fx - 62, FH + 5]] }, { e: [fx, fy + 44 + bre, 54, 14] }],
+      'rgb(2,2,2)', `rgb(${55 * glow},${55 * glow},${55 * glow})`, 1.2);
+    if (turn > 0.3) {
+      const on = hash(Math.floor(t * 14)) > 0.2 ? 1 : 0.2;
+      Fx.fillStyle = `rgba(225,225,225,${on * sm(0.3, 1, turn)})`;
+      Fx.fillRect(fx - turn * 3 - 8, fy - 2 + bre, 3, 2); Fx.fillRect(fx - turn * 3 + 5, fy - 2 + bre, 3, 2);
+    }
+    fig2 = { x: fx - turn * 3, y: fy + bre, r: 20 };
+  }
+  return { viewer: { x: vx, y: vy, r: 17 }, fig2, black };
+}
+function grain(t, g) {
+  const im = Fx.getImageData(0, 0, FW, FH), d = im.data, fr = Math.floor(t * 30);
+  for (let y = 0; y < FH; y++) {
+    const line = (h2(y, fr) - 0.5) * 0.03 + (g > 0 && h2(y >> 3, fr) < g * 0.35 ? (h2(y, fr + 7) - 0.3) * g * 0.5 : 0);
+    for (let x = 0; x < FW; x++) {
+      const i = (y * FW + x) * 4;
+      const n = (hash(i * 0.37 + fr * 91.7) - 0.5) * (0.07 + g * 0.25) + line;
+      const v = clamp(d[i] / 255 + n) * 255;
+      d[i] = d[i + 1] = d[i + 2] = v;
+    }
+  }
+  Fx.putImageData(im, 0, 0);
+}
+
+// ---------------------------------------------------------------- screen (SW x SH), warp + tint
+const S = mk(SW, SH), Sx = S.getContext('2d');
+const O = mk(SW, SH), Ox = O.getContext('2d'), oIm = Ox.createImageData(SW, SH);
+const MAP = new Int32Array(SW * SH), SHADE = new Float32Array(SW * SH);
+for (let y = 0; y < SH; y++) for (let x = 0; x < SW; x++) {
+  const u = x / SW * 2 - 1, v = y / SH * 2 - 1, r2 = u * u * 0.9 + v * v;
+  const k = 1 + 0.075 * r2, su = u * k, sv = v * k, i = y * SW + x;
+  if (Math.abs(su) > 1 || Math.abs(sv) > 1) { MAP[i] = -1; continue; }
+  const sx = Math.round((su + 1) / 2 * (SW - 1)), sy = Math.round((sv + 1) / 2 * (SH - 1));
+  MAP[i] = (sy * SW + sx) * 4;
+  const edge = Math.min(1 - Math.abs(su), 1 - Math.abs(sv));
+  const scan = (sy % 3 === 2) ? 0.72 : 1;
+  SHADE[i] = scan * (1 - 0.45 * r2 * r2) * sm(0, 0.02, edge);
+}
+const TINT = new Uint8ClampedArray(256 * 3);
+for (let v = 0; v < 256; v++) {
+  const f = v / 255;
+  TINT[v * 3] = 3 + 252 * clamp(0.22 * f + 0.6 * f ** 2.2); TINT[v * 3 + 1] = 6 + 249 * clamp(f ** 1.12); TINT[v * 3 + 2] = 5 + 250 * clamp(0.48 * f ** 1.1 + 0.4 * f ** 2);
+}
+const MONO = '"VT323", monospace';
+function corrupt(s, g, seed) {
+  if (g <= 0) return s;
+  return s.split('').map((c, k) => (c !== ' ' && hash(seed * 13 + k) < g * 0.4) ? '#$%&@?/\\<>'[Math.floor(hash(k + seed) * 10)] : c).join('');
+}
+function logLines(t, block) {
+  let start = -99;
+  for (const e of LOG) if (e[2] === block && e[1] === '#CLEAR' && e[0] <= t) start = Math.max(start, e[0]);
+  return LOG.filter(e => e[2] === block && e[1] !== '#CLEAR' && e[0] >= start && e[0] <= t)
+    .map(e => ({ text: e[1].slice(0, Math.floor((t - e[0]) * CPS) + 1), full: e[1], style: e[3], typing: (t - e[0]) * CPS < e[1].length, at: e[0] }));
+}
+function drawLog(t, g) {
+  const LH = 38, x0 = 34; Sx.font = `38px ${MONO}`; Sx.textBaseline = 'top';
+  const fr = Math.floor(t * 30);
+  const put = (L, x, y) => {
+    const s = corrupt(L.text, g, fr + y);
+    if (L.style === 1) {
+      const blink = (t - L.at) < 1.2 ? (Math.floor(t * 6) % 2) : 1;
+      const w = Sx.measureText(s).width;
+      if (blink) { Sx.fillStyle = 'rgba(235,235,235,0.95)'; Sx.fillRect(x - 6, y - 2, w + 12, LH - 2); Sx.fillStyle = '#000'; Sx.fillText(s, x, y); }
+      else { Sx.fillStyle = '#f0f0f0'; Sx.fillText(s, x, y); }
+    } else {
+      Sx.lineWidth = 6; Sx.strokeStyle = 'rgba(0,0,0,0.6)'; Sx.strokeText(s, x, y);
+      Sx.fillStyle = L.style === 2 ? '#9a9a9a' : '#e8e8e8'; Sx.fillText(s, x, y);
+    }
+    if (L.typing || (L === last && Math.floor(t * 2.5) % 2 === 0)) { Sx.fillStyle = '#eee'; Sx.fillRect(x + Sx.measureText(s).width + 4, y + 4, 16, LH - 10); }
+  };
+  const top = logLines(t, 'top').slice(-5), bot = logLines(t, 'bot').slice(-3);
+  const all = [...top, ...bot].sort((a, b) => a.at - b.at), last = all[all.length - 1];
+  top.forEach((L, k) => put(L, x0, 30 + k * LH));
+  bot.forEach((L, k) => put(L, x0, SH - 34 - (bot.length - k) * LH));
+}
+function bracket(x, y, s, label, t) {     // tracking box in screen space
+  const k = s * 0.35; Sx.strokeStyle = '#f2f2f2'; Sx.lineWidth = 4;
+  Sx.beginPath();
+  for (const [cx, cy, dx, dy] of [[x - s, y - s, 1, 1], [x + s, y - s, -1, 1], [x - s, y + s, 1, -1], [x + s, y + s, -1, -1]]) {
+    Sx.moveTo(cx, cy + dy * k); Sx.lineTo(cx, cy); Sx.lineTo(cx + dx * k, cy);
+  }
+  Sx.stroke();
+  if (label) { Sx.font = `30px ${MONO}`; Sx.fillStyle = '#f2f2f2'; Sx.textBaseline = 'bottom'; Sx.fillText(label, x - s, y - s - 6); Sx.textBaseline = 'top'; }
+}
+function drawScreen(t) {
+  const g = glitchAt(t), cam2 = CAM2(t);
+  let info;
+  if (cam2) info = drawCam2(t); else info = { fig: drawCorridor(t) };
+  grain(t, g);
+  // tape -> screen, in strips with line jitter and a rolling tracking band
+  Sx.fillStyle = '#000'; Sx.fillRect(0, 0, SW, SH);
+  Sx.imageSmoothingEnabled = true;
+  const fr = Math.floor(t * 30), ST = 6, band = ((t * 0.11) % 1.4) * SH;
+  for (let y = 0; y < SH; y += ST) {
+    let off = Math.sin(y * 0.045 + t * 2.7) * 1.2;
+    if (Math.abs(y - band) < 22) off += 9 * (1 - Math.abs(y - band) / 22);
+    if (g > 0 && h2(y >> 4, fr) < g * 0.6) off += (h2(y, fr) - 0.5) * 90 * g;
+    Sx.drawImage(F, 0, y / SH * FH, FW, ST / SH * FH, off, y, SW, ST);
+  }
+  // rolling bar
+  const rb = ((t * 0.18) % 1.3) * SH - 80, gr = Sx.createLinearGradient(0, rb - 70, 0, rb + 70);
+  gr.addColorStop(0, 'rgba(255,255,255,0)'); gr.addColorStop(0.5, 'rgba(255,255,255,0.05)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  Sx.fillStyle = gr; Sx.fillRect(0, rb - 70, SW, 140);
+  // OSD (right)
+  Sx.font = `32px ${MONO}`; Sx.textBaseline = 'top'; Sx.textAlign = 'right'; Sx.fillStyle = '#e0e0e0';
+  if (cam2) { Sx.fillText('CAM_02', SW - 30, 30); if (Math.floor(t * 2) % 2 === 0) Sx.fillText('● LIVE', SW - 30, 62); }
+  else {
+    const sec = 8 + Math.floor(t < 30.75 ? t : t - 30.75);
+    Sx.fillText('CAM_01', SW - 30, 30); Sx.fillText(`04-17-87 03:12:${String(sec % 60).padStart(2, '0')}`, SW - 30, 62);
+  }
+  Sx.textAlign = 'left';
+  // tracking boxes
+  const sc = SW / FW;
+  if (!cam2 && info.fig && t > 9.6) {
+    const f = info.fig, s = Math.max(26, f.hr * sc * 2.2), jit = t < 10.2 ? (hash(fr) - 0.5) * 30 : 0;
+    bracket(f.head[0] * sc + jit, f.head[1] * sc, s, t > 10.5 ? 'SUBJ ?' : '', t);
+  }
+  if (cam2 && !info.black) {
+    if (t > 23.9 && t < 25.45) bracket(info.viewer.x * sc, info.viewer.y * sc, info.viewer.r * sc * 1.5, 'SUBJECT_01', t);
+    if (info.fig2 && t > 26.0) {
+      const lock = sm(26.0, 26.5, t), s = info.fig2.r * sc * (1.9 - lock * 0.4 - sm(29.3, 29.9, t) * 0.25);
+      bracket(info.fig2.x * sc + (1 - lock) * (hash(fr) - 0.5) * 60, info.fig2.y * sc, s, 'SUBJECT_02', t);
+    }
+  }
+  drawLog(t, g);
+  // heavy glitch: displaced blocks
+  if (g > 0.6) for (let k = 0; k < 6; k++) {
+    const bw = 80 + h2(k, fr) * 300, bh = 10 + h2(k + 9, fr) * 50, x = h2(k + 3, fr) * SW, y = h2(k + 5, fr) * SH;
+    Sx.drawImage(S, x, y, bw, bh, x + (h2(k + 1, fr) - 0.5) * 160, y + (h2(k + 2, fr) - 0.5) * 30, bw, bh);
+  }
+  // warp + scanlines + phosphor tint
+  const src = Sx.getImageData(0, 0, SW, SH).data, out = oIm.data;
+  const lift = 1 + g * 0.2;
+  for (let i = 0, j = 0; i < SW * SH; i++, j += 4) {
+    const m = MAP[i];
+    if (m < 0) { out[j] = out[j + 1] = out[j + 2] = 0; out[j + 3] = 255; continue; }
+    const v = Math.min(255, src[m] * SHADE[i] * lift) | 0, q = v * 3;
+    out[j] = TINT[q]; out[j + 1] = TINT[q + 1]; out[j + 2] = TINT[q + 2]; out[j + 3] = 255;
+  }
+  Ox.putImageData(oIm, 0, 0);
+  return g;
+}
+
+// ---------------------------------------------------------------- room + monitor
+const ROOM = mk(W, H);
+(function buildRoom() {
+  const r = ROOM.getContext('2d');
+  let g = r.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#030604'); g.addColorStop(0.5, '#0a120c'); g.addColorStop(1, '#020302');
+  r.fillStyle = g; r.fillRect(0, 0, W, H);
+  // equipment racks
+  for (const [x, w] of [[600, 260], [880, 240], [-40, 200]]) {
+    r.fillStyle = '#0b130e'; r.fillRect(x, 120, w, 1300);
+    for (let y = 150; y < 1400; y += 70) { r.fillStyle = '#111c15'; r.fillRect(x + 14, y, w - 28, 52); r.fillStyle = '#070b08'; for (let k = 0; k < 9; k++) r.fillRect(x + 24 + k * ((w - 60) / 9), y + 14, 6, 26); }
+  }
+  // reel-to-reel deck behind, upper left
+  r.fillStyle = '#1a201b'; r.fillRect(-30, 300, 420, 300); r.fillStyle = '#232a24'; r.fillRect(-30, 300, 420, 14);
+  // desk
+  g = r.createLinearGradient(0, 1420, 0, H); g.addColorStop(0, '#141b15'); g.addColorStop(1, '#030403');
+  r.fillStyle = g; r.fillRect(0, 1420, W, H - 1420);
+  r.fillStyle = '#1f2820'; r.fillRect(0, 1418, W, 6);
+})();
+function reel(cx, cy, R, ang) {
+  X.save(); X.translate(cx, cy); X.rotate(ang);
+  X.fillStyle = '#2a312b'; X.beginPath(); X.arc(0, 0, R, 0, 7); X.fill();
+  X.fillStyle = '#121713'; X.beginPath(); X.arc(0, 0, R * 0.62, 0, 7); X.fill();   // tape pack
+  X.fillStyle = '#3a423b';
+  for (let k = 0; k < 3; k++) { X.rotate(Math.PI * 2 / 3); X.beginPath(); X.moveTo(-R * 0.12, R * 0.2); X.lineTo(R * 0.12, R * 0.2); X.lineTo(R * 0.3, R * 0.9); X.lineTo(-R * 0.3, R * 0.9); X.closePath(); X.fill(); }
+  X.fillStyle = '#6a726b'; X.beginPath(); X.arc(0, 0, R * 0.14, 0, 7); X.fill();
+  X.restore();
+}
+function rr(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function drawMonitor(t, scrBright) {
+  const bx = 52, by = 462, bw = 976, bh = 950;
+  X.fillStyle = 'rgba(0,0,0,0.6)'; rr(X, bx + 20, by + 30, bw, bh, 40); X.fill();
+  let g = X.createLinearGradient(0, by, 0, by + bh); g.addColorStop(0, '#a29d86'); g.addColorStop(0.55, '#8c8873'); g.addColorStop(1, '#5f5c4e');
+  X.fillStyle = g; rr(X, bx, by, bw, bh, 38); X.fill();
+  g = X.createLinearGradient(bx, 0, bx + bw, 0); g.addColorStop(0, 'rgba(0,0,0,0.35)'); g.addColorStop(0.2, 'rgba(0,0,0,0)'); g.addColorStop(0.85, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,0.4)');
+  X.fillStyle = g; rr(X, bx, by, bw, bh, 38); X.fill();
+  // recess
+  X.fillStyle = '#2a2a22'; rr(X, SX - 34, SY - 34, SW + 68, SH + 68, 46); X.fill();
+  X.fillStyle = '#0d0f0c'; rr(X, SX - 12, SY - 12, SW + 24, SH + 24, 40); X.fill();
+  // phosphor spill on the bezel
+  X.save(); X.globalCompositeOperation = 'lighter';
+  g = X.createRadialGradient(SX + SW / 2, SY + SH / 2, SH * 0.3, SX + SW / 2, SY + SH / 2, SW * 0.75);
+  g.addColorStop(0, `rgba(60,140,90,${0.18 * scrBright})`); g.addColorStop(1, 'rgba(0,0,0,0)');
+  X.fillStyle = g; X.fillRect(bx, by, bw, bh); X.restore();
+  // controls
+  const cy = SY + SH + 92;
+  X.fillStyle = '#4c4a3f'; X.fillRect(bx + 60, cy - 18, 150, 40);
+  X.font = '600 22px "IBM Plex Mono"'; X.fillStyle = '#5a5749'; X.fillText('MODEL 87', bx + 250, cy + 8);
+  for (let k = 0; k < 5; k++) { X.fillStyle = '#c9c4ac'; rr(X, bx + 560 + k * 58, cy - 12, 44, 30, 5); X.fill(); X.fillStyle = 'rgba(0,0,0,0.35)'; X.fillRect(bx + 560 + k * 58, cy + 14, 44, 4); }
+  X.fillStyle = Math.floor(t * 1.5) % 2 ? '#ff8a2a' : '#c4601a'; X.beginPath(); X.arc(bx + 870, cy + 3, 7, 0, 7); X.fill();
+  X.fillStyle = 'rgba(255,140,40,0.25)'; X.beginPath(); X.arc(bx + 870, cy + 3, 16, 0, 7); X.fill();
+  // stand
+  X.fillStyle = '#4a483c'; X.fillRect(W / 2 - 160, by + bh, 320, 18);
+}
+const ox = SX + SW / 2, oy = SY + SH / 2;
+function fitText(txt, wt, fam, size, maxW) { X.font = `${wt} ${size}px ${fam}`; while (X.measureText(txt).width > maxW && size > 10) { size -= 2; X.font = `${wt} ${size}px ${fam}`; } return size; }
+function render(t) {
+  t = ((t % END) + END) % END;
+  const g = drawScreen(t);
+  const push = 1.12 + 0.07 * sm(0, END, t) + (CAM2(t) ? 0.025 : 0);
+  const shake = g > 0.6 ? (hash(Math.floor(t * 30)) - 0.5) * 10 * g : 0;
+  X.setTransform(1, 0, 0, 1, 0, 0);
+  X.drawImage(ROOM, 0, 0);
+  X.save(); X.translate(ox + shake, oy); X.scale(push, push); X.translate(-ox, -oy);
+  // racks' LEDs
+  for (let k = 0; k < 14; k++) { const on = hash(k * 7 + Math.floor(t * (1 + k % 3))) > 0.4; X.fillStyle = on ? (k % 4 ? '#3dff7a' : '#ff9a3a') : '#132017'; X.fillRect(630 + (k % 7) * 34, 170 + Math.floor(k / 7) * 420, 7, 5); }
+  reel(90, 420, 104, t * 2.1); reel(300, 420, 104, t * 2.6 + 1);
+  const scrBright = CAM2(t) ? (t >= 25.45 && t < 25.95 ? 0.15 : 0.55) : 1;
+  drawMonitor(t, scrBright);
+  X.save(); rr(X, SX, SY, SW, SH, 34); X.clip();
+  X.drawImage(O, SX, SY);
+  X.globalCompositeOperation = 'lighter'; X.filter = 'blur(10px)'; X.globalAlpha = 0.3; X.drawImage(O, SX, SY);
+  X.filter = 'none'; X.globalAlpha = 1; X.globalCompositeOperation = 'source-over';
+  let gg = X.createLinearGradient(SX, SY, SX + SW * 0.6, SY + SH * 0.7);   // glass reflection
+  gg.addColorStop(0, 'rgba(255,255,255,0.07)'); gg.addColorStop(0.4, 'rgba(255,255,255,0.015)'); gg.addColorStop(1, 'rgba(255,255,255,0)');
+  X.fillStyle = gg; X.fillRect(SX, SY, SW, SH);
+  X.restore();
+  // screen light on the room and desk
+  X.globalCompositeOperation = 'lighter';
+  gg = X.createRadialGradient(ox, SY + SH + 420, 50, ox, SY + SH + 420, 600);
+  gg.addColorStop(0, `rgba(40,110,65,${0.22 * scrBright})`); gg.addColorStop(1, 'rgba(0,0,0,0)');
+  X.fillStyle = gg; X.fillRect(0, 1400, W, 520);
+  X.globalCompositeOperation = 'source-over';
+  X.restore();
+  // vignette
+  gg = X.createRadialGradient(W / 2, H * 0.48, H * 0.25, W / 2, H * 0.48, H * 0.72);
+  gg.addColorStop(0, 'rgba(0,0,0,0)'); gg.addColorStop(1, 'rgba(0,0,0,0.7)'); X.fillStyle = gg; X.fillRect(0, 0, W, H);
+  // hook (top) — readable from frame 0
+  gg = X.createLinearGradient(0, 0, 0, 430); gg.addColorStop(0, 'rgba(0,0,0,0.85)'); gg.addColorStop(1, 'rgba(0,0,0,0)'); X.fillStyle = gg; X.fillRect(0, 0, W, 430);
+  X.textAlign = 'center'; X.textBaseline = 'alphabetic';
+  fitText('THIS TAPE IS FROM 1987.', 600, '"Oswald"', 104, 960);
+  X.fillStyle = '#ffffff'; X.fillText('THIS TAPE IS FROM 1987.', W / 2, 225);
+  fitText("SO WHY DOES IT KNOW YOU'RE WATCHING?", 600, '"Oswald"', 64, 980);
+  X.fillStyle = '#8dffb0'; X.fillText("SO WHY DOES IT KNOW YOU'RE WATCHING?", W / 2, 305);
+  // bottom caption, typed
+  for (const [a, b, txt] of CAPTIONS) if (t >= a && t < b) {
+    const n = Math.min(txt.length, Math.floor((t - a) * 45) + 1), shown = txt.slice(0, n);
+    const al = sm(b, b - 0.25, t);
+    X.globalAlpha = 1 - sm(b - 0.25, b, t);
+    const size = fitText(txt, 500, '"IBM Plex Mono"', 50, 980);
+    X.font = `500 ${size}px "IBM Plex Mono"`;
+    const full = X.measureText(txt).width, x0 = W / 2 - full / 2;
+    X.textAlign = 'left'; X.fillStyle = 'rgba(0,0,0,0.75)'; X.fillRect(x0 - 22, 1600 - size, full + 44, size * 1.55);
+    X.fillStyle = '#f4f4ee'; X.fillText(shown, x0, 1600 + size * 0.12);
+    if (n < txt.length || Math.floor(t * 2.5) % 2 === 0) { X.fillStyle = '#8dffb0'; X.fillRect(x0 + X.measureText(shown).width + 6, 1600 - size * 0.72, size * 0.5, size * 0.85); }
+    X.globalAlpha = 1; X.textAlign = 'center';
+  }
+  X.textAlign = 'left';
+}
+window.render = render; window.renderAt = render; window.END = END;
+document.fonts.ready.then(() => Promise.all(['38px "VT323"', '600 40px "Oswald"', '500 40px "IBM Plex Mono"'].map(f => document.fonts.load(f)))).then(() => { render(0); window.ready = true; });
+</script></body></html>

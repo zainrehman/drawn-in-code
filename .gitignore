@@ -4,3 +4,7 @@ __pycache__/
 *.wav
 *.png
 frames/
+*.jpg
+stills/
+preview/
+archive-001/scene.html
